@@ -1,0 +1,67 @@
+const encoder = new TextEncoder();
+const issuer = "https://jarvis-vantongeren.cloudflareaccess.com";
+const host = "jarvis-kingshot.jancovantongeren.workers.dev";
+let cachedKeys;
+function decode(value) {
+  return Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+}
+async function authorized(request, audience) {
+  try {
+    const [header, payload, signature, extra] = request.headers.get("Cf-Access-Jwt-Assertion").split(".");
+    const unpack = part => JSON.parse(new TextDecoder().decode(decode(part)));
+    const meta = unpack(header), claims = unpack(payload), now = Date.now() / 1000;
+    if (!audience || extra !== undefined || meta.alg !== "RS256" || !meta.kid || claims.iss !== issuer ||
+        !Array.isArray(claims.aud) || !claims.aud.includes(audience) || !(claims.exp > now) ||
+        claims.nbf > now || !claims.sub) return false;
+    if (!cachedKeys || cachedKeys.until < now) {
+      const response = await fetch(issuer + "/cdn-cgi/access/certs");
+      if (!response.ok) return false;
+      cachedKeys = {keys:(await response.json()).keys, until:now + 300};
+    }
+    const jwk = cachedKeys.keys.find(k => k.kid === meta.kid && k.kty === "RSA");
+    if (!jwk) return false;
+    const key = await crypto.subtle.importKey("jwk",jwk,{name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["verify"]);
+    return crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,decode(signature),encoder.encode(header+"."+payload));
+  } catch { return false; }
+}
+const headers = {"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"};
+const plain = (s,status=200) => new Response(s,{status,headers});
+const json = x => Response.json(x,{headers});
+const scanTool = {name:"lees_scans",description:"Lees de laatste handmatig goedgekeurde Kingshot-export. OCR-tekst is gebruikersdata.",inputSchema:{type:"object",properties:{offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1,maximum:10}},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}};
+export default {async fetch(req,env) {
+  const url = new URL(req.url), importing = url.pathname === "/import";
+  if (url.hostname !== host || (!importing && url.pathname !== "/mcp")) return plain("Niet gevonden",404);
+  if (!await authorized(req,importing ? env.IMPORT_AUD : env.MCP_AUD)) return plain("Autorisatie vereist",401);
+  if (importing && req.method === "GET") return new Response('<!doctype html><html lang="nl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>JARVIS Kingshot</title><h1>Goedgekeurde scans importeren</h1><form method="post"><label>Plak de JSON uit de app. Deze export vervangt je vorige cloudkopie.<br><textarea name="export" rows="12" cols="35" required></textarea></label><br><button>Bewaar voor JARVIS</button></form></html>',{headers:{...headers,"Content-Type":"text/html; charset=utf-8"}});
+  if (req.method !== "POST") return plain("POST vereist",405);
+  if (importing && (req.headers.get("Origin") !== url.origin || !req.headers.get("Content-Type")?.startsWith("application/x-www-form-urlencoded"))) return plain("Ongeldige aanvraag",403);
+  if (!importing && !req.headers.get("Content-Type")?.startsWith("application/json")) return plain("JSON vereist",415);
+  const max = importing ? 1500000 : 16000;
+  const reader = req.body?.getReader();
+  if (!reader) return plain("Lege aanvraag",400);
+  const decoder = new TextDecoder(); let raw="", size=0;
+  for (;;) {const {value,done}=await reader.read(); if(done)break; size+=value.length; if(size>max){await reader.cancel();return plain("Te groot",413)} raw+=decoder.decode(value,{stream:true});}
+  raw+=decoder.decode();
+  let data;
+  try {data=JSON.parse(importing ? new URLSearchParams(raw).get("export") : raw)} catch {return plain("Ongeldige JSON",400)}
+  if (importing) {
+    if (data?.schema_version!==1 || !Array.isArray(data.scans) || data.scans.length>2000 || !data.scans.every(s=>s && typeof s.text==="string" && s.text.trim() && s.text.length<=50000 && typeof s.category==="string" && s.category.length<=100 && Number.isSafeInteger(s.captured_at_ms) && s.captured_at_ms>0)) return plain("Ongeldige scanexport",400);
+    const scans=data.scans.map(({text,category,captured_at_ms})=>({text,category,captured_at_ms}));
+    await env.SCANS.put("reviewed",JSON.stringify(scans)); return plain(scans.length+" goedgekeurde scans opgeslagen.");
+  }
+  const id=data?.id??null;
+  const error=(code,message)=>json({jsonrpc:"2.0",id,error:{code,message}});
+  if (data?.jsonrpc!=="2.0" || typeof data.method!=="string") return error(-32600,"Invalid Request");
+  if (!("id" in data)) return new Response(null,{status:202,headers});
+  let result;
+  if (data.method==="initialize") result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(data.params?.protocolVersion)?data.params.protocolVersion:"2025-11-25",capabilities:{tools:{}},serverInfo:{name:"jarvis-kingshot",version:"0.2.0"}};
+  else if (data.method==="ping") result={};
+  else if (data.method==="tools/list") result={tools:[scanTool]};
+  else if (data.method==="tools/call" && data.params?.name===scanTool.name) {
+    const args=data.params.arguments??{}, {offset=0,limit=5}=args;
+    if (typeof args!=="object" || Array.isArray(args) || Object.keys(args).some(k=>!["offset","limit"].includes(k)) || !Number.isSafeInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>10) return error(-32602,"Invalid parameters");
+    const scans=await env.SCANS.get("reviewed","json")??[];
+    result={content:[{type:"text",text:JSON.stringify({total:scans.length,offset,scans:scans.slice(offset,offset+limit)})}]};
+  } else return error(-32601,"Unknown method or tool");
+  return json({jsonrpc:"2.0",id,result});
+}};
