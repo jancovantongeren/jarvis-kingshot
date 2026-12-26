@@ -21,6 +21,7 @@ import org.json.JSONObject
 import org.json.JSONArray
 
 class MainActivity : Activity() {
+    private val workerBase = "https://jarvis-kingshot.jancovantongeren.workers.dev"
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private lateinit var output: EditText
     private lateinit var status: TextView
@@ -28,19 +29,22 @@ class MainActivity : Activity() {
     private lateinit var category: Spinner
     private var scans = JSONArray()
     private var capturedAt = 0L
+    private var mainView: ScrollView? = null
+    private var pendingCaptureAfterConnect = false
     private val prefs by lazy { getSharedPreferences("jarvis_reviewed", MODE_PRIVATE) }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         scans = try { JSONArray(prefs.getString("scans", "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
         val scroll = ScrollView(this).apply { fitsSystemWindows = true; isFillViewport = true }
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32,64,32,48) }
-        layout.addView(TextView(this).apply { text = "JARVIS Kingshot Intelligence v0.3"; textSize = 23f })
-        status = TextView(this).apply { text = "Alle scans blijven lokaal totdat je ze zelf deelt." }; layout.addView(status)
+        layout.addView(TextView(this).apply { text = "JARVIS Kingshot Intelligence v0.4"; textSize = 23f })
+        status = TextView(this).apply { text = "Live OCR wordt lokaal bewaard. Koppel JARVIS om live tekst automatisch door te sturen." }; layout.addView(status)
         liveStatus = TextView(this); layout.addView(liveStatus)
         fun button(label: String, action: () -> Unit) { layout.addView(Button(this).apply { text = label; setOnClickListener { action() } }) }
         button("Vraag advies aan JARVIS") { selectScans(false) }
         button("Deel met JARVIS via Cloudflare") { selectScans(true) }
-        button("Start live scan") { askCapture() }
+        button("Koppel JARVIS") { connectJARVIS() }
+        button("Start live scan") { startLiveScan() }
         button("Stop live scan") {
             if (CaptureService.running) stopService(Intent(this, CaptureService::class.java))
             liveStatus.text = "Stop aangevraagd. Open de conceptscans om te controleren."
@@ -66,8 +70,59 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle("Alle scans wissen?").setMessage("Concepten en goedgekeurde tekst worden lokaal verwijderd.")
                 .setNegativeButton("Annuleren", null).setPositiveButton("Wissen") { _, _ -> LiveScans.clear(this); scans = JSONArray(); prefs.edit().remove("scans").apply(); output.setText(""); capturedAt = 0; updateLive(); status.text = "Lokale scans gewist." }.show()
         }
-        scroll.addView(layout); setContentView(scroll)
+        scroll.addView(layout); mainView = scroll; setContentView(scroll)
         updateLive()
+        val callbackUri = intent?.data
+        if (callbackUri?.scheme == "jarvis-kingshot") handleConnectUri(callbackUri)
+        else if (intent?.getBooleanExtra("connect_jarvis", false) == true) connectJARVIS()
+    }
+
+    private fun startLiveScan() {
+        val token = AccessTokenStore.read(this)
+        if (token == null) {
+            pendingCaptureAfterConnect = true
+            status.text = "Meld je één keer aan bij JARVIS; daarna worden herkende live teksten automatisch gedeeld."
+            connectJARVIS()
+        } else askCapture()
+    }
+
+    private fun connectJARVIS() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$workerBase/connect")))
+            status.text = "Meld je aan in je browser. Accepteer daarna het verzoek om terug te keren naar JARVIS Kingshot."
+        } catch (_: Exception) {
+            status.text = "De beveiligde aanmeldpagina kon niet worden geopend."
+        }
+    }
+
+    private fun handleConnectUri(uri: Uri) {
+        if (uri.scheme == "jarvis-kingshot" && uri.host == "auth") {
+            val token = uri.getQueryParameter("token")
+            if (token != null && AccessTokenStore.isTrusted(token)) {
+                try {
+                    AccessTokenStore.save(this, token)
+                    mainView?.let { setContentView(it) }
+                    status.text = "JARVIS gekoppeld. Live herkende tekst wordt automatisch doorgestuurd."
+                    updateLive()
+                    if (pendingCaptureAfterConnect) {
+                        pendingCaptureAfterConnect = false
+                        askCapture()
+                    }
+                } catch (_: Exception) {
+                    status.text = "Opslaan van de beveiligde JARVIS-sessie is mislukt. Probeer opnieuw."
+                }
+            } else {
+                status.text = "De JARVIS-sessie is ongeldig of verlopen. Probeer opnieuw."
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val callbackUri = intent?.data
+        if (callbackUri?.scheme == "jarvis-kingshot") handleConnectUri(callbackUri)
+        else if (intent?.getBooleanExtra("connect_jarvis", false) == true) connectJARVIS()
     }
     private fun selectScans(cloud: Boolean) {
         if (CaptureService.running) {
@@ -196,13 +251,16 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    private fun updateLive() { liveStatus.text = "${CaptureService.message}\n${LiveScans.read(this).length()} live conceptscans · ${scans.length()} goedgekeurd" }
+    private fun updateLive() {
+        val link = if (AccessTokenStore.read(this) != null) "JARVIS gekoppeld · live tekst wordt automatisch doorgestuurd" else "JARVIS nog niet gekoppeld · live tekst blijft lokaal"
+        liveStatus.text = "${CaptureService.message}\n$link\n${LiveScans.read(this).length()} live conceptscans · ${scans.length()} goedgekeurd"
+    }
     override fun onResume() { super.onResume(); if (::liveStatus.isInitialized) updateLive() }
     private fun askCapture() {
         if (CaptureService.running) { updateLive(); return }
         if (Build.VERSION.SDK_INT < 34) { status.text = "Live scan vereist Android 14 of hoger. Gebruik anders een screenshot."; return }
         AlertDialog.Builder(this).setTitle("Kingshot live scannen")
-            .setMessage("Kies in het Android-venster uitsluitend Eén app en selecteer Kingshot. Kies niet het hele scherm. Elke 5 seconden wordt lokaal tekst herkend. Geen afbeeldingen opgeslagen of online verstuurd. Stop via de melding of deze app; na 10 minuten stopt de sessie automatisch.")
+            .setMessage("Kies in Android uitsluitend Eén app en selecteer Kingshot. Kies niet het hele scherm. Elke 5 seconden herkent JARVIS tekst op dit toestel en stuurt alleen de tekst automatisch via je privéverbinding door. Er worden geen screenshots verstuurd. Stop via de melding of deze app.")
             .setNegativeButton("Annuleren", null).setPositiveButton("Verder") { _, _ ->
                 if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
                 else requestCapture()

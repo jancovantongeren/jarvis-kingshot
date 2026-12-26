@@ -45,11 +45,11 @@ jobs:
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           "$TOOLS/apksigner" verify "$APK"
           "$TOOLS/aapt" dump badging "$APK" > "$RUNNER_TEMP/apk-info.txt"
-          grep -F "package: name='nl.jarvis.kingshot' versionCode='3' versionName='0.3'" "$RUNNER_TEMP/apk-info.txt"
+          grep -F "package: name='nl.jarvis.kingshot' versionCode='4' versionName='0.4'" "$RUNNER_TEMP/apk-info.txt"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: JARVIS-Kingshot-v0.3
+          name: JARVIS-Kingshot-v0.4
           path: kingshot-addon/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error

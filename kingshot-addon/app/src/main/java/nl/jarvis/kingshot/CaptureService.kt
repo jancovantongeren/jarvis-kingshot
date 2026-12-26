@@ -27,21 +27,26 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
 
 internal object LiveScans {
     private const val PREFS = "jarvis_live_v2"
     fun read(context: Context): JSONArray = try {
         JSONArray(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("scans", "[]") ?: "[]")
     } catch (_: Exception) { JSONArray() }
-    fun add(context: Context, text: String) {
+    fun add(context: Context, text: String): Boolean {
         val clean = text.trim().take(12000)
-        if (clean.length < 5) return
+        if (clean.length < 5) return false
         val old = read(context)
-        if ((0 until old.length()).any { old.optJSONObject(it)?.optString("text") == clean }) return
+        if ((0 until old.length()).any { old.optJSONObject(it)?.optString("text") == clean }) return false
         val next = JSONArray()
         for (i in maxOf(0, old.length() - 19) until old.length()) next.put(old.get(i))
         next.put(JSONObject().put("text", clean).put("captured_at_ms", System.currentTimeMillis()))
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("scans", next.toString()).apply()
+        return true
     }
     fun clear(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove("scans").apply()
 }
@@ -61,6 +66,7 @@ class CaptureService : Service() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val uploader = Executors.newSingleThreadExecutor()
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var reader: ImageReader? = null
@@ -71,6 +77,9 @@ class CaptureService : Service() {
     private var lastScan = 0L
     private var visible = true
     private var stopped = false
+    private var uploadPending = false
+    private var lastUploadAt = 0L
+    private var authAlerted = false
     private val callback = object : MediaProjection.Callback() {
         override fun onStop() { finish("Schermdeling gestopt.") }
         override fun onCapturedContentResize(width: Int, height: Int) {
@@ -104,7 +113,7 @@ class CaptureService : Service() {
             val stop = PendingIntent.getService(this, 1, Intent(this, CaptureService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val notification = Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle("JARVIS live scan actief").setContentText("Lokale tekstherkenning · tik Stop om te stoppen")
+                .setContentTitle("JARVIS live scan actief").setContentText("Tekstherkenning en privé synchroniseren · tik Stop om te stoppen")
                 .setOngoing(true).setContentIntent(open).addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stop).build()).build()
             if (Build.VERSION.SDK_INT >= 29) startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(ID, notification)
             val manager = getSystemService(MediaProjectionManager::class.java)
@@ -118,7 +127,6 @@ class CaptureService : Service() {
             running = true
             message = "Live scan actief. Open Kingshot."
             display = projection!!.createVirtualDisplay("JARVIS Live", width, height, density, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, handler)
-            handler.postDelayed({ finish("Live scan na 10 minuten gestopt.") }, 10 * 60 * 1000L)
         } catch (e: Exception) { finish("Start mislukt: ${e.message}") }
         return START_NOT_STICKY
     }
@@ -144,14 +152,97 @@ class CaptureService : Service() {
             busy = true
             try {
                 recognizer.process(InputImage.fromBitmap(frame, 0))
-                    .addOnSuccessListener { if (running && visible) { LiveScans.add(this@CaptureService, it.text); message = "Live scan actief: ${LiveScans.read(this@CaptureService).length()} conceptscans." } }
+                    .addOnSuccessListener {
+                        if (running && visible) {
+                            val added = LiveScans.add(this@CaptureService, it.text)
+                            message = "Live scan actief: ${LiveScans.read(this@CaptureService).length()} conceptscans."
+                            if (added) scheduleUpload()
+                        }
+                    }
                     .addOnFailureListener { if (running) message = "Tekstherkenning mislukt: ${it.message}" }
                     .addOnCompleteListener { frame.recycle(); busy = false }
             } catch (e: Exception) { frame.recycle(); busy = false; message = "Scan mislukt: ${e.message}" }
         }, handler)
     }
+
+    private fun scheduleUpload() {
+        if (uploadPending || stopped) return
+        uploadPending = true
+        val delay = maxOf(0L, 15_000L - (SystemClock.elapsedRealtime() - lastUploadAt))
+        handler.postDelayed({
+            uploadPending = false
+            if (!running || stopped) return@postDelayed
+            val token = AccessTokenStore.read(this)
+            if (token == null) {
+                message = "Live tekst blijft lokaal. JARVIS-aanmelding nodig."
+                notifyReconnect()
+                return@postDelayed
+            }
+            val scans = LiveScans.read(this)
+            if (scans.length() == 0) return@postDelayed
+            lastUploadAt = SystemClock.elapsedRealtime()
+            uploader.execute { upload(scans, token) }
+        }, delay)
+    }
+
+    private fun upload(scans: JSONArray, token: String) {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = URL("https://jarvis-kingshot.jancovantongeren.workers.dev/live").openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 12_000
+            connection.readTimeout = 12_000
+            connection.instanceFollowRedirects = false
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.setRequestProperty("Cookie", "CF_Authorization=$token")
+            connection.setRequestProperty("Cf-Access-Jwt-Assertion", token)
+            val body = JSONObject().put("schema_version", 1).put("scans", scans).toString().toByteArray(StandardCharsets.UTF_8)
+            connection.outputStream.use { it.write(body) }
+            val code = connection.responseCode
+            if (code in 200..299) {
+                authAlerted = false
+                message = "Live scan actief. Nieuwe tekst wordt veilig met JARVIS gesynchroniseerd."
+            } else if (code == 401 || code == 403 || code in 300..399) {
+                message = "JARVIS-aanmelding verlopen. Tik op de melding om opnieuw aan te melden."
+                notifyReconnect()
+            } else {
+                message = "Live OCR blijft lokaal; synchroniseren is tijdelijk mislukt."
+            }
+        } catch (_: Exception) {
+            message = "Live OCR blijft lokaal; synchroniseren is tijdelijk mislukt."
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun notifyReconnect() {
+        if (authAlerted) return
+        authAlerted = true
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "JARVIS live scan", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(
+            this, 3,
+            Intent(this, MainActivity::class.java)
+                .putExtra("connect_jarvis", true)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .setContentTitle("JARVIS opnieuw aanmelden")
+            .setContentText("Tik om live Kingshot-tekst weer veilig te synchroniseren.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(22, notification)
+    }
+
     private fun finish(reason: String) {
         if (stopped) return
+        val finalToken = AccessTokenStore.read(this)
+        val finalScans = LiveScans.read(this)
+        if (finalToken != null && finalScans.length() > 0) uploader.execute { upload(finalScans, finalToken) }
         stopped = true
         running = false
         message = reason
@@ -161,6 +252,7 @@ class CaptureService : Service() {
         projection?.unregisterCallback(callback)
         projection?.stop(); projection = null
         stopForeground(STOP_FOREGROUND_REMOVE)
+        uploader.shutdown()
         stopSelf()
     }
     override fun onDestroy() { finish("Live scan gestopt."); recognizer.close(); super.onDestroy() }
