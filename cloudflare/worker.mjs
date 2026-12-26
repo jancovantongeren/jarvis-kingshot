@@ -45,9 +45,10 @@ async function readBody(request, max) {
 }
 export default {async fetch(req,env) {
   const url = new URL(req.url);
-  const ownerPath = ["/import","/connect","/session","/live"].includes(url.pathname);
+  const importing = url.pathname === "/import";
+  const ownerPath = importing || ["/connect","/session","/live"].includes(url.pathname);
   if (url.hostname !== host || (!ownerPath && url.pathname !== "/mcp")) return plain("Niet gevonden",404);
-  if (!await authorized(req,ownerPath ? env.IMPORT_AUD : env.MCP_AUD)) return plain("Autorisatie vereist",401);
+  if (!await authorized(req,importing ? env.IMPORT_AUD : env.MCP_AUD)) return plain("Autorisatie vereist",401);
   if (url.pathname === "/connect" && req.method === "GET") return connectPage();
   if (url.pathname === "/session" && req.method === "GET") {
     return json({token:req.headers.get("Cf-Access-Jwt-Assertion")});
@@ -65,7 +66,6 @@ export default {async fetch(req,env) {
     await env.SCANS.put("live",JSON.stringify(scans),{expirationTtl:900});
     return json({stored:scans.length,updated_at_ms:Date.now()});
   }
-  const importing = url.pathname === "/import";
   if (importing && req.method === "GET") return new Response('<!doctype html><html lang="nl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>JARVIS Kingshot</title><h1>Goedgekeurde scans importeren</h1><form method="post"><label>Plak de JSON uit de app. Deze export vervangt je vorige cloudkopie.<br><textarea name="export" rows="12" cols="35" required></textarea></label><br><button>Bewaar voor JARVIS</button></form></html>',{headers:{...headers,"Content-Type":"text/html; charset=utf-8"}});
   if (url.pathname !== "/mcp" && !importing) return plain("Niet gevonden",404);
   if (req.method !== "POST") return plain("POST vereist",405);
