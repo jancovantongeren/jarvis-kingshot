@@ -15,7 +15,7 @@ Voor handmatige screenshots selecteer je de afbeelding, controleer je de herkend
 
 Voor privéopslag kies je Deel met JARVIS via Cloudflare. De app kopieert de selectie. Plak die na aanmelding op de importpagina en bevestig het vervangen van de cloudkopie. De MCP-functie lees_scans leest de laatste opgeslagen selectie. Lokaal wissen verwijdert alleen de gegevens op het toestel.
 
-De Worker gebruikt de KV-binding SCANS en aparte Cloudflare Access-doelgroepen IMPORT_AUD voor /import, /connect, /session en /live, en MCP_AUD voor /mcp. Alleen de eigenaar krijgt toegang. De app bewaart de Access-sessie versleuteld met Android Keystore.
+De Worker gebruikt de KV-binding SCANS en Cloudflare Access-doelgroep IMPORT_AUD voor /import. De hoofdapp-doelgroep MCP_AUD beschermt /mcp, /connect, /session en /live. Alleen de eigenaar krijgt toegang. De app bewaart de Access-sessie versleuteld met Android Keystore.
 
 
 Build: behoud de werkende GitHub Actions workflow, Java 17, SDK 35 en Gradle 8.9. Download de nieuwe debug APK uit de Actions-artifact. Omdat GitHub-runners een nieuwe debug signing key kunnen genereren, kan Android een update weigeren: bewaar eerst via JSON delen een kopie van je goedgekeurde scans buiten de app. Controleer die kopie. Concepten worden niet geëxporteerd. Gebruik JSON terugzetten om de export weer toe te voegen.
